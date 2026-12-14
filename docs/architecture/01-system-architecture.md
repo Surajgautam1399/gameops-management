@@ -1,9 +1,9 @@
-# Document 01 — Preliminary System Architecture
+# Document 01 — System Architecture
 
 **Project:** GameOps Management System  
 **Document ID:** ARCH-001  
-**Version:** 1.0 — Preliminary Reconstruction  
-**Status:** Draft for System Architect Review  
+**Version:** 1.1 — Updated with Approved Decisions  
+**Status:** Draft for System Architect Review — Approved decisions incorporated  
 **Architecture Style:** Modular Monolith  
 **Owner:** Product Owner
 
@@ -50,7 +50,7 @@ The system should:
 
 ## 2. Proposed Technology Stack
 
-The following stack is proposed, not yet finally approved.
+The following stack is proposed. Final selection requires architecture review, security assessment, and Product Owner approval.
 
 | Layer | Proposed technology | Purpose |
 |---|---|---|
@@ -66,9 +66,7 @@ The following stack is proposed, not yet finally approved.
 | UI automation | Playwright | Browser automation |
 | Containers | Docker Compose | Local and server deployment |
 | Version control | Git and GitHub | Source control |
-| Private network | Tailscale or WireGuard | Administrative network access |
-
-Final selection requires architecture review, security assessment, and Product Owner approval.
+| Private network | Tailscale or WireGuard | Administrative VPN access |
 
 ---
 
@@ -153,10 +151,12 @@ Responsible for:
 
 - Credit movement calculations.
 - Shift lifecycle rules.
-- Game activation rules.
+- Game activation and deactivation rules.
 - Vendor addition processing.
-- Correction approval and recalculation.
+- Late vendor addition request processing.
+- Correction approval and controlled recalculation.
 - Business-day calculations.
+- Alert category evaluation (hard discrepancies and review warnings).
 - Reporting rules.
 
 **Data Access Layer**
@@ -214,20 +214,23 @@ Responsibilities:
 - Activate games.
 - Deactivate games.
 - Maintain historical game records.
-- Set game activation timing.
+- Set game activation and deactivation timing.
 - Manage game-specific operational balances.
 
-When creating a game, the owner decides whether activation is immediate or begins with the next shift.
+**Activation:** When creating a game, the owner decides whether activation is immediate or begins with the next shift. Immediate activation requires an initial opening balance before balance tracking begins.
 
-Immediate activation requires an initial opening balance.
+**Deactivation:** The owner chooses one of two deactivation modes:
 
-Deactivated games must remain available in historical records.
+- **Immediate deactivation:** Takes effect immediately. Requires a final closing balance to be captured before the game is marked inactive. The final balance must be recorded and preserved before the deactivation is committed.
+- **Next-shift deactivation:** The game remains active through the current shift and is excluded from all subsequent shifts. Historical records are preserved.
+
+Deactivated games must remain available in all historical records and reports under both deactivation modes.
 
 ### 4.4 Balance Management
 
 The system maintains balances independently for each game.
 
-Version 1 supports whole-number credits only.
+**Version 1 supports whole-number (integer) credits only. Decimal or fractional values must be rejected by the backend.**
 
 Each applicable game requires:
 
@@ -251,9 +254,14 @@ Responsibilities:
 - Associate additions with the relevant shift.
 - Flag invalid or suspicious entries.
 
-Normal vendor additions should be recorded during an open shift.
+Normal vendor additions must be recorded during an open shift.
 
-Late vendor additions affecting finalized shifts require an owner-approved correction workflow.
+**Late vendor addition workflow:** When a vendor addition cannot be recorded before a shift is finalized, the agent submits a formal late-entry request. This is handled through the LATE_VENDOR_ADDITION_REQUESTS workflow, which is separate from general correction requests:
+
+1. Agent submits a late-entry request with: affected game, affected finalized shift, credit quantity, occurrence timestamp, and a mandatory request reason.
+2. The owner approves or rejects the request with a mandatory decision reason.
+3. If approved, the addition is applied through the correction workflow. The original finalized shift and its balances remain unchanged.
+4. All actions are recorded in the audit log.
 
 Vendor acquisition rates and payment schedules are outside Version 1.
 
@@ -262,7 +270,7 @@ Vendor acquisition rates and payment schedules are outside Version 1.
 Responsibilities:
 
 - Define configurable shift schedules.
-- Assign one agent per shift.
+- Assign exactly one agent per shift session.
 - Open assigned shifts.
 - Record actual opening timestamps.
 - Maintain opening balances.
@@ -271,7 +279,11 @@ Responsibilities:
 - Finalize shifts.
 - Automatically transfer closing balances to subsequent shifts.
 
-A shift definition is separate from an actual shift session.
+**A shift definition (template) is separate from an actual shift session (execution record).**
+
+**Shift frequency is owner-configurable.** Multiple shift sessions per business day using the same shift definition are permitted. The one-agent-per-session rule is enforced at the application layer, not as a database uniqueness constraint on shift definition per business day.
+
+**Cancelled shift behavior:** When an owner cancels a shift, a cancellation reason must be recorded. A replacement shift session is created and linked to the cancelled session. The replacement session inherits its opening balance from the most recent valid finalized shift.
 
 ### 4.7 Reconciliation
 
@@ -289,21 +301,21 @@ Interpretation:
 
 This calculation does not establish gross sales, gross redemptions, or actual profit.
 
-A net movement alone must not automatically be classified as an error.
+**A net movement alone must not automatically be classified as an error or discrepancy.**
 
-Discrepancy alerts should be based on identifiable conditions such as:
+**Two alert categories are supported:**
 
-- Missing closing balances.
-- Opening balance mismatches.
-- Duplicate or invalid vendor additions.
-- Unauthorized changes.
-- Unusual movement requiring owner review.
+- **Hard Discrepancy:** An objective data issue the system can independently identify. Examples: missing closing balance, mismatched opening balance from the previous finalized shift, duplicate or invalid vendor entry, unauthorized balance change. These are facts, not judgments.
+
+- **Review Warning:** An unusual pattern that may require owner judgment. Examples: net credit movement outside owner-configured thresholds. Review warnings do not automatically block shift finalization.
+
+Discrepancy alerts should only be raised for independently identifiable conditions. The specific threshold values for review warnings are owner-configurable and stored in APP_SETTINGS.
 
 ### 4.8 Correction Approval
 
 Only the owner approves or rejects correction requests in Version 1.
 
-Each request should include:
+**Correction request fields (submitted by agent):**
 
 - Request identifier.
 - Requesting user.
@@ -311,17 +323,29 @@ Each request should include:
 - Affected shift or record.
 - Original value.
 - Proposed value.
-- Reason.
+- **Request reason** — mandatory at submission; provided by the requesting agent.
 - Submission timestamp.
-- Decision.
-- Owner decision reason.
+
+**Decision fields (completed by owner):**
+
+- Decision (Approved or Rejected).
+- **Decision reason** — mandatory for both approval and rejection; provided by the owner.
+- Reviewing owner identity.
 - Decision timestamp.
 
-A decision reason is mandatory for approval and rejection.
+**Correction workflow:**
+
+1. Agent submits correction request with request reason.
+2. Owner reviews the request.
+3. **Application generates an impact preview** showing all affected shift balances, downstream opening balances, reconciliation results, and generated reports.
+4. Owner reviews the impact preview.
+5. Owner approves or rejects with a mandatory decision reason.
+6. If approved, the change is applied as a separate adjustment record.
+7. Controlled recalculation updates all affected downstream records.
+8. Affected report runs are marked for regeneration.
+9. All actions are recorded in the audit log.
 
 Original finalized records must never be silently overwritten or deleted.
-
-Approved historical corrections require a controlled correction process.
 
 ### 4.9 Reporting
 
@@ -338,6 +362,14 @@ Daily reports are generated after the final shift of the configured business day
 
 Reports must distinguish operational net credit movement from actual financial profit.
 
+**Report versioning:** When an approved correction changes source data after a report has been generated, the original report is preserved and marked as superseded. A regenerated version is created and linked to the original via a `superseded_by_id` reference. Original reports are never deleted.
+
+**Report storage and retention:**
+- Report files are stored on the self-hosted server filesystem.
+- Online availability: 12 months.
+- Backup retention: 90 days (included in the standard backup process).
+- Access follows role-based permissions. Sensitive reports are owner-only.
+
 ### 4.10 Notifications
 
 Version 1 supports:
@@ -353,7 +385,7 @@ SMS notifications are not included.
 
 PostgreSQL is the proposed relational database.
 
-The following entities form the preliminary data model.
+The following entities form the confirmed data model.
 
 | Entity | Purpose |
 |---|---|
@@ -362,31 +394,37 @@ The following entities form the preliminary data model.
 | PERMISSIONS | Available application permissions |
 | USER_ROLES | User-to-role assignments |
 | ROLE_PERMISSIONS | Role-to-permission assignments |
-| GAMES | Game configuration and activation |
+| GAMES | Game configuration, activation, and deactivation |
 | SHIFT_DEFINITIONS | Configurable shift templates |
-| BUSINESS_DAYS | Business-day periods |
-| SHIFT_SESSIONS | Actual shift execution records |
-| SHIFT_GAME_BALANCES | Per-game opening and closing balances |
-| VENDOR_ADDITIONS | Normal approved vendor credit entries |
-| RECONCILIATION_RESULTS | Calculated operational movement results |
+| BUSINESS_DAYS | Business-day periods (8:00 AM America/Chicago boundaries) |
+| SHIFT_SESSIONS | Actual shift execution records (one agent per session) |
+| SHIFT_GAME_BALANCES | Per-game opening and closing balances with source traceability |
+| VENDOR_ADDITIONS | Normal and late-entry-approved vendor credit entries |
+| LATE_VENDOR_ADDITION_REQUESTS | Formal requests for vendor additions to finalized shifts |
+| RECONCILIATION_RESULTS | Calculated operational movement results with alert categories |
 | CORRECTION_REQUESTS | Requests for changes to existing records |
 | BALANCE_ADJUSTMENTS | Approved balance adjustments |
 | AUDIT_LOGS | Historical activity and change records |
 | NOTIFICATIONS | In-app notification records |
-| REPORT_RUNS | Report generation and version history |
+| REPORT_RUNS | Report generation history with versioning |
+| APP_SETTINGS | Owner-configurable application settings (time zone, thresholds) |
 
 ### 5.1 Relationship Overview
 
 - A user may have multiple roles.
 - A role may contain multiple permissions.
 - A game may have many shift balance records.
-- A shift session belongs to one assigned agent.
+- A shift session belongs to exactly one assigned agent.
 - A shift session contains balances for applicable games.
 - A shift may contain multiple vendor additions.
-- A correction request references an affected record.
-- An approved correction may create one or more adjustment records.
+- A late-entry request, if approved, produces a vendor addition linked back to the request.
+- A correction request references an affected balance record.
+- An approved correction creates one or more adjustment records.
+- A SHIFT_GAME_BALANCES record records which prior finalized shift provided its opening balance (`opening_balance_source_shift_id`).
+- A cancelled shift session is linked to its replacement session.
 - Important operations create audit log records.
-- Reports may reference finalized shift results and approved corrections.
+- A report run may be superseded by a newer version (`superseded_by_id`).
+- APP_SETTINGS stores the confirmed business-day time zone and owner-configured alert thresholds.
 
 ### 5.2 Data Integrity
 
@@ -401,19 +439,25 @@ Examples:
 
 The database must prevent invalid or unauthorized updates through appropriate constraints and backend authorization.
 
+**All credit balance and quantity columns use INTEGER type. Decimal values must be rejected at the application layer.**
+
 ---
 
 ## 6. Shift Processing Architecture
 
 ### 6.1 Business-Day Rules
 
-The configured business day starts at 8:00 AM local time and ends immediately before 8:00 AM the following day.
+**Confirmed:** The business day begins at **8:00 AM America/Chicago** and ends immediately before 8:00 AM the following day.
 
-The exact IANA time-zone identifier and daylight-saving behavior remain open technical decisions.
+All system timestamps are stored in **UTC**. Business-day boundary calculations and display use the America/Chicago IANA time-zone identifier. Daylight-saving transitions are handled automatically.
+
+The business day a shift belongs to is determined by its opening time.
+
+Shifts may span the 8:00 AM boundary. Edge cases for shifts that cross midnight or span the boundary require implementation specification before coding begins.
 
 ### 6.2 Shift Lifecycle
 
-Proposed statuses:
+Confirmed statuses:
 
 - Scheduled
 - Open
@@ -422,11 +466,15 @@ Proposed statuses:
 - Finalized
 - Cancelled
 
-The exact permitted state transitions must be validated during implementation.
+**Cancelled shift replacement:** When a shift is cancelled, a cancellation reason must be recorded and a replacement session created and linked to the cancelled session. The replacement inherits its opening balance from the most recent valid finalized shift.
+
+The exact permitted state transitions must be validated and documented before implementation begins.
 
 ### 6.3 Opening Balance
 
 The opening balance of a new shift is inherited from the previous finalized shift's closing balance.
+
+The relationship is explicitly recorded in `SHIFT_GAME_BALANCES.opening_balance_source_shift_id`, making every opening balance traceable to the specific finalized shift that provided it.
 
 If the previous shift has not been finalized, the system must not silently create an opening balance from incomplete information.
 
@@ -437,14 +485,15 @@ The incomplete shift must remain visible for owner review.
 1. Agent opens assigned shift.
 2. System displays applicable game opening balances.
 3. Agent records vendor additions during the shift.
-4. Agent enters final closing balances.
+4. Agent enters final closing balances (whole numbers only).
 5. Agent saves draft if additional review is needed.
 6. Agent submits completed closing balances.
 7. System validates required values.
 8. System calculates net credit movement.
-9. System records reconciliation results.
-10. System finalizes the shift.
-11. Finalized closing balances become the next shift's opening balances.
+9. System evaluates alert conditions; raises Hard Discrepancy or Review Warning as applicable.
+10. System records reconciliation results.
+11. System finalizes the shift.
+12. Finalized closing balances become the next shift's opening balances.
 
 There is exactly one agent assigned to each shift.
 
@@ -461,28 +510,28 @@ Historical corrections require special handling because finalized records may al
 - Preserve the original finalized record.
 - Store the proposed correction separately.
 - Require owner approval.
-- Require an owner decision reason.
-- Generate a correction impact preview.
+- Require an owner decision reason (mandatory for both approval and rejection).
+- **Generate a correction impact preview before the owner confirms the decision.**
 - Identify all affected subsequent records.
 - Apply controlled recalculation.
 - Preserve original and corrected results.
+- Mark affected report runs for regeneration.
 - Record all actions in the audit log.
 
 ### 7.2 Controlled Recalculation
 
-The system must identify affected:
+The system must identify and update affected:
 
 - Shift balances.
-- Subsequent opening balances.
+- Subsequent opening balances (traced via `opening_balance_source_shift_id`).
 - Reconciliation results.
-- Historical reports.
-- Report versions.
+- Historical report runs (marked with `requires_regeneration = true`).
 
 The correction process must not silently rewrite finalized history.
 
-It must produce traceable original and corrected results.
+It must produce traceable original and corrected results, with the original always preserved.
 
-The detailed correction schema, concurrency handling, failure recovery, and rollback strategy require further architecture design.
+**Remaining architecture work:** The detailed concurrency handling, failure recovery, and rollback strategy for the recalculation process still require architecture design before implementation begins. These are technical design questions, not Product Owner decisions.
 
 ---
 
@@ -504,6 +553,7 @@ The detailed correction schema, concurrency handling, failure recovery, and roll
 - Owner-only administrative functionality.
 - Restricted agent history access.
 - Owner-only correction approval.
+- Owner-only late vendor addition request approval.
 
 ### 8.3 Session Security
 
@@ -513,14 +563,12 @@ The exact session expiration and renewal behavior must be defined during authent
 
 ### 8.4 Network Security
 
-The intended access model includes:
+**Confirmed access model:**
 
-- Public HTTPS registration and login portal.
-- Private VPN or private-network restrictions for administrative access.
-- PostgreSQL not exposed directly to the public internet.
+- **Public HTTPS portal:** Registration and login are accessible over the public internet via HTTPS.
+- **Private VPN:** Administrative access uses Tailscale or WireGuard for private-network restrictions. This is the confirmed direction; the final network topology details require a security review before implementation.
+- PostgreSQL is not exposed directly to the public internet.
 - Secure communication between application services.
-
-The final public/private routing architecture requires a security and deployment review.
 
 ### 8.5 Audit Logging
 
@@ -548,10 +596,10 @@ Proposed deployment components:
 - Application server.
 - PostgreSQL database.
 - HTTPS reverse proxy.
-- Container runtime.
+- Container runtime (Docker Compose).
 - Backup process.
 - Monitoring and logging.
-- Private VPN access for administrative functions.
+- Private VPN access for administrative functions (Tailscale or WireGuard).
 
 ### 9.2 Hardware Considerations
 
@@ -577,10 +625,10 @@ A UPS, monitoring, documented recovery process, and tested backups are required 
 
 ## 10. Backup and Disaster Recovery
 
-Requirements:
+### 10.1 Database Backup Requirements
 
-- Daily backups.
-- 90-day retention.
+- Daily automated backups.
+- **90-day retention.**
 - Encrypted off-site backup.
 - Local backup capability.
 - Restricted backup access.
@@ -590,6 +638,15 @@ Requirements:
 Recovery point objective and recovery time objective remain to be formally defined.
 
 PostgreSQL point-in-time recovery should be evaluated.
+
+### 10.2 Report File Retention
+
+Report files are stored on the self-hosted server filesystem.
+
+- **Online availability:** 12 months.
+- **Backup retention:** 90 days (included in the standard backup process).
+
+Role-based access controls apply to all stored report files. Sensitive reports are accessible to the owner only.
 
 ---
 
@@ -624,7 +681,10 @@ Testing must cover:
 - Permission enforcement.
 - Shift handover.
 - Reconciliation calculations.
+- Hard discrepancy and review warning detection.
+- Late vendor addition request workflow.
 - Historical correction processing.
+- Report versioning.
 - Security testing.
 - Regression testing.
 
@@ -645,35 +705,54 @@ The QA Test Strategy and Test Plan is maintained as a separate project document.
 
 | Risk | Potential impact | Proposed mitigation |
 |---|---|---|
-| Incorrect shift handover | Incorrect opening balances | Transactional finalization and integration tests |
-| Historical correction errors | Incorrect later balances and reports | Impact preview and controlled recalculation |
-| Unauthorized access | Exposure or modification of business data | Backend RBAC and security testing |
-| Time-zone errors | Incorrect business-day reporting | Explicit IANA time-zone handling and boundary tests |
-| Duplicate vendor entries | Incorrect reconciliation | Validation and review alerts |
+| Incorrect shift handover | Incorrect opening balances | Transactional finalization; `opening_balance_source_shift_id` traceability; integration tests |
+| Historical correction errors | Incorrect later balances and reports | Impact preview; controlled recalculation; report versioning; audit trail |
+| Unauthorized access | Exposure or modification of business data | Backend RBAC; VPN for administrative access; security testing |
+| Time-zone errors | Incorrect business-day boundary calculations | America/Chicago confirmed; UTC storage; IANA-aware date library; boundary tests |
+| Duplicate vendor entries | Incorrect reconciliation | Validation; Hard Discrepancy alert; audit log |
+| Late vendor entry mishandling | Incorrect shift balances | Formal late-entry request workflow; original shift preserved; owner approval required |
+| Recalculation failure mid-process | Inconsistent downstream records | Transaction boundaries; failure recovery design (still required) |
 | Server or power failure | Application downtime or data loss | UPS, backups, monitoring, recovery testing |
-| Incomplete audit history | Reduced traceability | Centralized audit recording and access restrictions |
+| Incomplete audit history | Reduced traceability | Centralized audit recording; append-only access restrictions |
 
 ---
 
-## 14. Open Architecture Decisions
+## 14. Architecture Decisions
 
-The following decisions require review and Product Owner approval.
+### 14.1 Resolved Decisions
 
-1. Final frontend and backend framework selection.
-2. Authentication library and session implementation.
-3. Exact business-day IANA time zone.
-4. Daylight-saving handling.
-5. Cross-business-day shift behavior.
-6. Effective-dated game activation rules.
-7. Detailed correction request and adjustment schema.
-8. Historical recalculation and recovery strategy.
-9. Report versioning after approved corrections.
-10. Public portal and private administrative access topology.
-11. Backup recovery objectives.
-12. Reconciliation review thresholds.
-13. Deployment hardware and network architecture.
+The following decisions have been reviewed and approved by the Product Owner.
 
-These decisions must not be treated as finalized simply because they appear in this preliminary proposal.
+| Decision | Resolution |
+|---|---|
+| Business-day IANA time zone | **America/Chicago.** Business day: 8:00 AM to immediately before 8:00 AM next day. |
+| Timestamp storage | **UTC** for all system timestamps. America/Chicago used for display and boundary calculations. |
+| Daylight-saving handling | Automatic, via IANA time-zone identifier. |
+| Shift concurrency | **Exactly one agent per session.** Owner configures shift frequency. Multiple sessions per business day permitted. Enforced at application layer. |
+| Game deactivation modes | **Immediate** (requires final balance capture) or **next-shift** (owner chooses). Historical records preserved under both modes. |
+| Late vendor additions | Formal **LATE_VENDOR_ADDITION_REQUESTS** workflow. Original finalized shift preserved. Owner approval with mandatory decision reason required. |
+| Discrepancy alert categories | **Hard Discrepancy** (objective data issues) and **Review Warning** (unusual patterns, owner-configurable thresholds in APP_SETTINGS). |
+| Correction request fields | **`request_reason`** mandatory at submission (agent). **`decision_reason`** mandatory for both approval and rejection (owner). |
+| Correction impact preview | Required before owner confirms approval. Must show all affected shift balances, opening balances, reconciliation results, and reports. |
+| Controlled recalculation scope | Updates all affected shift balances, downstream opening balances, and reconciliation results. Marks affected report runs with `requires_regeneration`. Original values always preserved. |
+| Report versioning | Originals preserved. Regenerated versions linked via **`superseded_by_id`**. Originals marked as superseded, never deleted. |
+| Report storage | Self-hosted server filesystem. 12-month online availability. 90-day backup retention. Role-based access. Sensitive reports owner-only. |
+| Public and private access topology | **Public HTTPS** for registration and login. **Tailscale or WireGuard VPN** for administrative access. PostgreSQL not publicly exposed. Final topology requires security review. |
+| Credit precision | **INTEGER only.** Decimal values rejected at application layer. |
+
+### 14.2 Open Technical Decisions
+
+The following items require resolution before or during implementation. They are technical design questions, not new Product Owner decisions.
+
+| Item | Why It Remains Open |
+|---|---|
+| Final frontend and backend framework approval | Proposed (Next.js, Node.js); requires PO approval before implementation begins |
+| Authentication library (Auth.js or equivalent) | Proposed; requires security review and PO approval |
+| Cross-business-day shift edge cases | Opening time determines business day (confirmed); specific implementation edge cases need specification |
+| Correction concurrency, failure recovery, rollback strategy | Requires detailed architecture design |
+| RPO and RTO definitions | Not yet formally defined |
+| Final network topology details | Direction confirmed (VPN); specific routing and firewall rules require security review |
+| Server hardware selection | Pending |
 
 ---
 
@@ -681,14 +760,15 @@ These decisions must not be treated as finalized simply because they appear in t
 
 Before implementation begins, the System Architect should:
 
-- Review the PRD and SRS.
-- Review the database design.
+- Review the PRD and SRS v1.1.
+- Review the database design v1.1.
 - Review the API specification.
 - Review the UI/UX specification.
 - Identify contradictions and missing requirements.
 - Evaluate the proposed technology stack.
 - Review security boundaries.
-- Resolve or document critical architectural risks.
+- Design correction concurrency and rollback strategy.
+- Resolve or document all open technical decisions in Section 14.2.
 - Produce architecture decision records.
 - Present recommendations to the Product Owner.
 
@@ -698,4 +778,8 @@ The Product Owner must approve significant architectural and business-rule chang
 
 ## 16. Document Status
 
-> **Note:** This section was truncated in the source provided. The opening sentence reads: "Current status: Preliminary architecture reconstructed from previously —" and does not continue. The remainder of this section should be completed when the original document is located.
+**Version 1.1** — This document has been updated to incorporate all Product Owner decisions approved during the pre-development planning phase. The resolved decisions in Section 14.1 are confirmed and must not be reopened without Product Owner review.
+
+The open items in Section 14.2 are technical implementation questions. They must be resolved by the System Architect before development begins on their respective modules.
+
+The original Version 1.0 was reconstructed from planning notes. Section 16 of that version was truncated and has been replaced by this status note.
