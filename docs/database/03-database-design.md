@@ -4,8 +4,8 @@
 
 **Project:** Multi-Game Credit and Shift Management System
 **Document:** Database Design and ERD
-**Version:** 1.1 — Updated with Approved Decisions
-**Status:** Draft for review — Approved decisions incorporated
+**Version:** 1.2 — Correction Concurrency and Report Generation Columns Incorporated
+**Status:** Draft for review — Approved decisions incorporated through N-8
 **Related documents:** PRD, Preliminary System Architecture, SRS
 
 ---
@@ -76,6 +76,7 @@ erDiagram
     LATE_VENDOR_ADDITION_REQUESTS ||--o| VENDOR_ADDITIONS : approved_as
 
     SHIFT_GAME_BALANCES ||--o{ RECONCILIATION_RESULTS : evaluated_by
+    RECONCILIATION_RESULTS ||--o| RECONCILIATION_RESULTS : superseded_by
 
     USERS ||--o{ CORRECTION_REQUESTS : submits
     SHIFT_GAME_BALANCES ||--o{ CORRECTION_REQUESTS : concerns
@@ -190,6 +191,7 @@ Stores each game or platform managed by the business.
 | deactivation_mode                  | VARCHAR   | IMMEDIATE or NEXT_SHIFT — set when deactivation is planned |
 | deactivated_at                     | TIMESTAMP | Timestamp when game became inactive (nullable)           |
 | deactivated_by                     | UUID      | Owner who deactivated the game (nullable, FK to USERS)   |
+| balance_chain_version              | INTEGER   | Monotonically increasing counter; incremented by every transaction that modifies this game's balance chain (shift finalization, correction approval, cancellation/replacement affecting balances). Used for preview staleness detection. Default 0, NOT NULL. |
 | created_by                         | UUID      | Owner or authorized user                                 |
 | created_at                         | TIMESTAMP | Creation date                                            |
 | updated_at                         | TIMESTAMP | Last update                                              |
@@ -335,6 +337,13 @@ Stores calculated results for each game in each shift.
 | alert_category           | VARCHAR   | NULL if no alert; HARD_DISCREPANCY or REVIEW_WARNING     |
 | alert_detail             | TEXT      | Description of the specific discrepancy or warning (nullable) |
 | calculated_at            | TIMESTAMP | Calculation timestamp                                    |
+| superseded_by_id         | UUID      | FK to RECONCILIATION_RESULTS (self-reference, nullable). Set when this record is replaced by a correction-driven recalculation. NULL means this is the current active record. Declared DEFERRABLE INITIALLY DEFERRED. |
+
+**Versioning constraints:**
+
+- **Partial unique index:** `UNIQUE (shift_game_balance_id) WHERE superseded_by_id IS NULL` — enforces that exactly one active reconciliation result exists per balance record. This is a standard non-deferrable partial unique index.
+- **Deferrable FK:** The self-referencing FK on `superseded_by_id` is `DEFERRABLE INITIALLY DEFERRED`. This allows the correction approval transaction to `UPDATE` the existing row (setting `superseded_by_id = newUUID`) before `INSERT`ing the new row, within the same transaction.
+- The active reconciliation result for any `shift_game_balance_id` is always the row where `superseded_by_id IS NULL`.
 
 **Core calculation:**
 
@@ -372,14 +381,20 @@ Stores requests to correct submitted or finalized operational records.
 | status                | VARCHAR   | Pending, Approved, Rejected                                   |
 | reviewed_by           | UUID      | Owner who reviewed the request (nullable until decided)       |
 | decision_reason       | TEXT      | Owner's reason for approval or rejection (NOT NULL when decided) |
-| reviewed_at           | TIMESTAMP | Review timestamp (nullable until decided)                     |
-| created_at            | TIMESTAMP | Request timestamp                                             |
+| reviewed_at                | TIMESTAMP | Review timestamp (nullable until decided)                     |
+| preview_version            | UUID      | Token written when the owner generates an impact preview. Nullable until first preview is generated. |
+| preview_chain_version      | INTEGER   | The value of `GAMES.balance_chain_version` at the time the preview was generated. Nullable until first preview is generated. |
+| preview_generated_at       | TIMESTAMP | Timestamp when the current preview token was written (UTC). Nullable until first preview is generated. |
+| preview_approved_version   | UUID      | The `preview_version` token that was active when the owner submitted the approval. Copied from the request body at approval time. Used to validate preview staleness. Nullable until approval is submitted. |
+| created_at                 | TIMESTAMP | Request timestamp                                             |
 
 **Rules:**
 
 - `request_reason` is mandatory at submission.
 - `decision_reason` is mandatory for both approval and rejection. It must be recorded before the decision is finalized.
 - An impact preview must be generated and presented to the owner before the approval decision is confirmed.
+- `preview_version` and `preview_chain_version` are written atomically by the preview endpoint using `RETURNING`. The same transaction acquires the game lock to prevent concurrent chain modifications during preview computation.
+- At approval, the backend validates that `preview_approved_version` (from the request body) matches `preview_version` on the row, and that `GAMES.balance_chain_version` matches `preview_chain_version`. If either fails, the approval is rejected with `409 PREVIEW_STALE`.
 - Original finalized records must remain preserved.
 
 ### 5.14 BALANCE_ADJUSTMENTS
@@ -396,6 +411,8 @@ Stores approved balance corrections separately from the original balance record.
 | approved_by           | UUID      | Approving owner                               |
 | approved_at           | TIMESTAMP | Approval timestamp                            |
 | reason                | TEXT      | Correction explanation (NOT NULL)             |
+
+**Important constraint:** `UNIQUE (correction_request_id)` — only one adjustment record may exist per correction request. This prevents duplicate adjustment writes if the approval transaction is retried.
 
 The original submitted value must remain recoverable. Corrections must not erase the historical record.
 
@@ -455,8 +472,14 @@ Stores generated report history and parameters.
 | requires_regeneration  | BOOLEAN   | True if source data has been corrected since generation    |
 | invalidated_at         | TIMESTAMP | Timestamp when report was marked as requiring regeneration (nullable) |
 | superseded_by_id       | UUID      | FK to REPORT_RUNS — points to the newer version that replaced this report (nullable) |
+| generation_claim_token | UUID      | Token held by the active generation worker during regeneration. Written when a worker claims the row. Cleared on completion or expiry. Nullable when no regeneration is in progress. |
+| claim_expires_at       | TIMESTAMP | UTC expiry time for the current generation claim. If the current time exceeds this value and generation has not completed, the row is eligible for reclaiming. Nullable when no claim is active. |
+| replacement_row_id     | UUID      | FK to REPORT_RUNS — the replacement row being built by the current generation attempt. Nullable when no regeneration is in progress. Set at the same time as `generation_claim_token`. |
+| created_by_claim_token | UUID      | For replacement rows only: the `generation_claim_token` of the original row that created this replacement. Used to identify orphaned replacement rows after a claim expires. Nullable for original (non-replacement) rows. |
 
 **Report versioning policy:** When an approved correction causes source data to change, affected reports are marked with `requires_regeneration = true` and `invalidated_at` set. When a report is regenerated, the original record remains preserved and its `superseded_by_id` is set to point to the new version. Original reports are never deleted.
+
+**Artifact path convention:** Each report's artifact file path is derived from that report run's own row UUID. No two rows share the same path. For regeneration, the replacement row's UUID provides its path — a stale or expired worker cannot write to the same location as a newer worker's replacement row.
 
 **Storage and retention:** Report files are stored on the self-hosted server filesystem. The `file_path` column records the location. Online availability: 12 months. Backup retention: 90 days. Access to reports follows role-based permissions. Sensitive reports are owner-only.
 
@@ -575,6 +598,12 @@ The implementation should include:
 - `NOT NULL` constraints on `request_reason` and `decision_reason` in CORRECTION_REQUESTS and LATE_VENDOR_ADDITION_REQUESTS.
 - `NOT NULL` constraint on `reason` in BALANCE_ADJUSTMENTS.
 - `cancelled_reason NOT NULL` when `status = Cancelled` in SHIFT_SESSIONS (enforced at application layer or via check constraint).
+- `UNIQUE (correction_request_id)` on BALANCE_ADJUSTMENTS — prevents duplicate adjustment records for the same correction request.
+- **RECONCILIATION_RESULTS versioning constraints:**
+  - Partial unique index: `UNIQUE (shift_game_balance_id) WHERE superseded_by_id IS NULL` — only one active reconciliation result per balance record.
+  - Deferrable self-referencing FK: `superseded_by_id REFERENCES RECONCILIATION_RESULTS(id) DEFERRABLE INITIALLY DEFERRED` — allows UPDATE-before-INSERT within the same transaction.
+- **GAMES.balance_chain_version** must be incremented (not set directly) by every transaction that modifies a game's balance chain. Applications must use `balance_chain_version = balance_chain_version + 1` and not overwrite with a fixed value.
+- **REPORT_RUNS claim token constraints:** `generation_claim_token` and `claim_expires_at` are set together atomically. They must be cleared (set to NULL) on completion or expiry. `replacement_row_id` and `created_by_claim_token` together must be consistent: if either is set on a row, both must be set.
 
 ## 8. Indexing Strategy
 
@@ -595,13 +624,19 @@ Initial indexes should support the most common application queries:
 | LATE_VENDOR_ADDITION_REQUESTS  | status, created_at                          |
 | RECONCILIATION_RESULTS         | shift_game_balance_id                       |
 | RECONCILIATION_RESULTS         | reconciliation_status, alert_category       |
+| RECONCILIATION_RESULTS         | Partial unique index: (shift_game_balance_id) WHERE superseded_by_id IS NULL |
+| RECONCILIATION_RESULTS         | superseded_by_id (for version chain traversal) |
 | CORRECTION_REQUESTS            | status, created_at                          |
+| CORRECTION_REQUESTS            | preview_version (for token lookup at approval validation) |
 | AUDIT_LOGS                     | actor_user_id, created_at                   |
 | AUDIT_LOGS                     | entity_type, entity_id                      |
 | NOTIFICATIONS                  | user_id, is_read, created_at                |
 | REPORT_RUNS                    | report_type, generated_at                   |
 | REPORT_RUNS                    | requires_regeneration                       |
 | REPORT_RUNS                    | superseded_by_id                            |
+| REPORT_RUNS                    | generation_claim_token (for claim validation and orphaned-row queries) |
+| REPORT_RUNS                    | created_by_claim_token (for orphaned replacement row identification) |
+| REPORT_RUNS                    | claim_expires_at WHERE generation_claim_token IS NOT NULL (for lease expiry queries) |
 | APP_SETTINGS                   | Unique index on setting_key                 |
 
 Indexes should be reviewed against real query patterns and execution plans after implementation.
@@ -650,6 +685,14 @@ All decisions originally listed as open have been reviewed and approved by the P
 | Game activation and deactivation | Immediate deactivation requires a final closing balance. Next-shift deactivation excludes the game from subsequent shifts. Owner chooses the mode. Historical records preserved under both options. | RESOLVED |
 | Discrepancy definition | Two alert categories: Hard Discrepancy (objective data issues) and Review Warning (unusual patterns, owner-configurable thresholds). Net movement alone is not automatically a discrepancy. | RESOLVED |
 | Shift concurrency | Each shift session is assigned to exactly one agent. The one-agent rule is enforced at the application layer. The owner configures shift frequency. Multiple sessions per business day using the same shift definition are permitted. | RESOLVED |
+| Correction approval transaction protocol (N-1) | `BEGIN` → `SET LOCAL lock_timeout = '10s'` → `SELECT GAMES FOR UPDATE` (ascending UUID order) → `SELECT CORRECTION_REQUESTS FOR UPDATE` → validate → write → recalculate or enqueue → `COMMIT`. | RESOLVED |
+| Effective balance calculation (N-2) | `effective_closing = closing_balance + SUM(corrected_value − previous_value)` over approved `BALANCE_ADJUSTMENTS`. `SHIFT_GAME_BALANCES` never modified. `GAMES.balance_chain_version` incremented by every chain-modifying transaction. | RESOLVED |
+| Preview consistency mechanism (N-3) | Preview endpoint is `POST`. Game lock + correction request lock under `READ COMMITTED`. `preview_version`, `preview_chain_version`, `preview_generated_at` written atomically. Approval validates both tokens under game lock; `409 PREVIEW_STALE` on mismatch. | RESOLVED |
+| Reconciliation record versioning (N-4) | `UPDATE` old row (set `superseded_by_id = newUUID`) before `INSERT` new row. Partial unique index on `(shift_game_balance_id) WHERE superseded_by_id IS NULL`. Deferrable FK on `superseded_by_id`. Active row = `superseded_by_id IS NULL`. | RESOLVED |
+| Report generation lifecycle (N-5) | Claim token + lease expiration on original row. Unique artifact path per replacement row UUID. Replacement row records `created_by_claim_token`. Atomic dual-row completion conditional on claim token. Orphaned-row maintenance. | RESOLVED |
+| Lock ordering (N-6) | Game locks acquired in ascending `game_id` UUID order in all balance chain transactions. | RESOLVED |
+| Approval idempotency (N-7) | Already-Approved → `200 alreadyProcessed: true`. Already-Rejected → `409 ALREADY_REJECTED`. | RESOLVED |
+| Synchronous chain limit (N-8) | Pre-go-live benchmark establishes synchronous limit. Within limit: synchronous recalculation. Beyond limit: async queue. Specific limit pending benchmark. | RESOLVED |
 
 ## 12. Version 1 Database Acceptance Criteria
 
@@ -676,7 +719,16 @@ The database design will be ready for implementation review when:
 - [ ] Important actions are recorded in audit history.
 - [ ] Historical data remains available when users or games are deactivated.
 - [ ] Database constraints and transactions protect critical operations.
+- [ ] `GAMES.balance_chain_version` column exists, defaults to 0, and is incremented by every balance-chain-modifying transaction.
+- [ ] `RECONCILIATION_RESULTS.superseded_by_id` column exists; partial unique index `(shift_game_balance_id) WHERE superseded_by_id IS NULL` is in place; self-referencing FK is `DEFERRABLE INITIALLY DEFERRED`.
+- [ ] `CORRECTION_REQUESTS` has `preview_version`, `preview_chain_version`, `preview_generated_at`, and `preview_approved_version` columns.
+- [ ] `BALANCE_ADJUSTMENTS` has `UNIQUE (correction_request_id)` constraint.
+- [ ] `REPORT_RUNS` has `generation_claim_token`, `claim_expires_at`, `replacement_row_id`, and `created_by_claim_token` columns.
+- [ ] Report artifact file paths are derived from each row's UUID; no two rows share a path.
+- [ ] Correction approval transaction acquires game locks in ascending UUID order.
+- [ ] Preview endpoint (`POST`) writes preview token atomically and returns it in the response.
+- [ ] Approval endpoint validates `preview_version` and `balance_chain_version` before writing.
 
 ---
 
-**Document status:** Version 1.1 — Approved decisions incorporated. The entities and relationships provide an implementation foundation. The schema is ready for architecture review before implementation begins.
+**Document status:** Version 1.2 — All approved decisions incorporated through N-8. The entities and relationships provide an implementation foundation. The schema is ready for architecture review before implementation begins.

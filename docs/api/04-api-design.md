@@ -4,9 +4,9 @@
 
 **Project:** Multi-Game Credit and Shift Management System  
 **Document:** API Design and Backend Contract  
-**Version:** 1.1 — Updated with Approved Decisions  
-**Status:** Draft for technical review — Aligned with SRS v1.1, DB Design v1.1, Architecture v1.1  
-**Related documents:** PRD, System Architecture v1.1, SRS v1.1, Database Design v1.1
+**Version:** 1.2 — Correction Concurrency, Preview Consistency, and Report Generation Lifecycle Incorporated  
+**Status:** Draft for technical review — Aligned with SRS v1.1, DB Design v1.2, Architecture v1.2  
+**Related documents:** PRD, System Architecture v1.2, SRS v1.1, Database Design v1.2
 
 ---
 
@@ -611,11 +611,23 @@ The backend must:
 
 ### 9.2 Correction impact preview
 
-`GET /api/v1/corrections/{requestId}/impact-preview`
+`POST /api/v1/corrections/{requestId}/impact-preview`
 
 **Authorization:** Owner only.
 
-Purpose: Return all records that would be affected if this correction is approved. The owner must review this before confirming approval.
+**Method note:** This is a `POST`, not a `GET`, because the operation writes a preview token to the database (see Architecture Section 7.5). The request body is empty `{}` or may be omitted.
+
+Purpose: Compute and persist a consistent impact preview showing all records that would be affected if this correction is approved. The owner must review this before confirming approval.
+
+**Backend behavior:**
+
+1. Within a transaction, acquire the game lock (`SELECT FROM GAMES FOR UPDATE` in ascending `game_id` UUID order) and the correction request row lock (`SELECT FROM CORRECTION_REQUESTS FOR UPDATE`), using `READ COMMITTED` isolation.
+2. Read the current balance chain under those locks.
+3. Compute the full preview: affected shift balances, downstream opening balances, reconciliation results, and report runs.
+4. Write `preview_version` (new UUID), `preview_chain_version` (current `GAMES.balance_chain_version`), and `preview_generated_at` to the `CORRECTION_REQUESTS` row using `UPDATE … RETURNING`.
+5. Return the preview data along with `previewVersion` and `previewGeneratedAt`.
+
+The returned `previewVersion` must be passed back in the approval request body. If the balance chain changes between preview generation and approval (detected via `balance_chain_version`), the approval returns `409 PREVIEW_STALE`.
 
 Example response:
 
@@ -624,6 +636,8 @@ Example response:
   "success": true,
   "data": {
     "correctionRequestId": "request-uuid",
+    "previewVersion": "preview-token-uuid",
+    "previewGeneratedAt": "2026-12-13T09:00:00Z",
     "originalValue": 270,
     "requestedValue": 300,
     "affectedShiftBalances": [
@@ -650,20 +664,34 @@ Example response:
 
 ```json
 {
-  "decisionReason": "Physical count on file confirms the corrected balance."
+  "decisionReason": "Physical count on file confirms the corrected balance.",
+  "previewVersion": "preview-token-uuid"
 }
 ```
 
-`decisionReason` is mandatory. Return 422 if absent or empty.
+`decisionReason` is mandatory. Return `422` if absent or empty.
 
-Expected behavior:
-- Record the decision, `decisionReason`, reviewing owner, and decision timestamp.
-- Preserve the original finalized record without modification.
-- Create a BALANCE_ADJUSTMENTS record.
-- Trigger controlled recalculation of all affected shift balances and reconciliation results.
-- Mark all affected report runs with `requiresRegeneration: true`.
-- Notify the requesting user.
-- Record all actions in the audit log.
+`previewVersion` is mandatory. Return `422` if absent. This must be the token returned by the most recent call to `POST /corrections/{requestId}/impact-preview`.
+
+**Backend behavior (follows the transaction protocol in Architecture Section 7.3):**
+
+1. `BEGIN` transaction.
+2. `SET LOCAL lock_timeout = '10s'`.
+3. `SELECT FROM GAMES FOR UPDATE` (ascending `game_id` UUID order) for all games affected by this correction.
+4. `SELECT FROM CORRECTION_REQUESTS FOR UPDATE` for this request.
+5. Validate:
+   - `status` is `Pending` — if already `Approved`, return `200` with `alreadyProcessed: true` (idempotency). If already `Rejected`, return `409 ALREADY_REJECTED`.
+   - `previewVersion` in the request body matches `preview_version` on the correction request row.
+   - `GAMES.balance_chain_version` matches `preview_chain_version` on the correction request row.
+   - If either token check fails, return `409 PREVIEW_STALE`. The owner must refresh the preview before approving.
+6. Write: insert `BALANCE_ADJUSTMENTS` record (enforced `UNIQUE (correction_request_id)`); update `CORRECTION_REQUESTS.status` to `Approved`, record `decision_reason`, `reviewed_by`, `reviewed_at`, and `preview_approved_version`.
+7. Recalculate: perform controlled recalculation within this transaction if the downstream chain is within the synchronous limit; otherwise enqueue for asynchronous processing.
+8. Mark affected `REPORT_RUNS` with `requires_regeneration = true` and set `invalidated_at`.
+9. `COMMIT`.
+10. Notify the requesting user.
+11. Record all actions in the audit log.
+
+**If `lock_timeout` is reached:** Return `503 Service Unavailable` with `Retry-After: 5`.
 
 Every correction must preserve:
 - Original value.
@@ -813,12 +841,31 @@ Returns the full version chain for a report, ordered from oldest to newest. Each
 
 Purpose: Regenerate a report that has been marked `requiresRegeneration: true` after approved corrections changed its source data.
 
-Expected behavior:
-- Confirm the report exists and `requiresRegeneration` is true.
-- Generate a new report run using the corrected source data.
-- Preserve the original report run without modification.
-- Set the original report's `supersededById` to point to the new run.
-- Record the regeneration in the audit log.
+**Backend behavior (follows the report generation lifecycle in Architecture Section 7.7):**
+
+1. Confirm the report exists and `requiresRegeneration` is `true`. Return `422` if neither condition is met.
+2. Atomically claim the original row: write `generation_claim_token` (new UUID), `claim_expires_at` (current time + configured lease duration), and `replacement_row_id` (pre-generated UUID for the replacement row). This write is conditional on `generation_claim_token` being NULL or `claim_expires_at` being in the past. If a valid claim already exists, return `409 Conflict` with error code `GENERATION_IN_PROGRESS`.
+3. Insert the replacement `REPORT_RUNS` row using the pre-generated UUID. Set `created_by_claim_token` to the token from step 2. The replacement row's `file_path` is derived from its own UUID.
+4. Generate the report to the UUID-based temp file path.
+5. On completion: atomically update both rows in a single transaction, conditional on the original row's `generation_claim_token` still matching. If it matches:
+   - Original row: set `superseded_by_id = <replacementId>`, clear `generation_claim_token`, `claim_expires_at`, `replacement_row_id`.
+   - Replacement row: set `status = Completed`, set `file_path`.
+6. If the token no longer matches: discard temp file and return without writing.
+7. Record the regeneration in the audit log.
+
+**Response on successful initiation:**
+```json
+{
+  "success": true,
+  "data": {
+    "reportId": "original-uuid",
+    "replacementReportId": "replacement-uuid",
+    "status": "Generating"
+  }
+}
+```
+
+**Orphaned row cleanup:** A maintenance process identifies replacement rows whose `created_by_claim_token` matches a claim that has expired and not completed, and removes the orphaned row and its temp file.
 
 ## 12. Application Settings APIs
 
@@ -899,7 +946,11 @@ Audit access must be permission-controlled. Normal application users must not be
 - Sensitive information excluded from application logs.
 - Audit logging for sensitive operations.
 - Automatic session expiration after 30 minutes of inactivity.
-- **Idempotency:** Approval and rejection endpoints (correction approve/reject, late-entry approve/reject) must be safe against duplicate submissions. A second identical request on an already-decided record must return the current state without re-processing.
+- **Idempotency:** Approval and rejection endpoints (correction approve/reject, late-entry approve/reject) must be safe against duplicate submissions:
+  - Correction **approve** on an already-approved request: return `200` with `alreadyProcessed: true` in the response body. No re-processing occurs.
+  - Correction **approve** on an already-rejected request: return `409` with error code `ALREADY_REJECTED`.
+  - Late-entry approve/reject endpoints follow the same pattern.
+  - These rules apply after the game lock is acquired, ensuring the idempotency check reflects committed state.
 
 ## 16. QA and API Testing Requirements
 
@@ -955,6 +1006,27 @@ Each endpoint must have tests covering:
 - Immediate game deactivation requires and records final balance.
 - Multiple shift sessions per business day using the same definition permitted.
 
+### Correction concurrency and preview consistency testing
+- Approving a correction without first calling the preview endpoint returns `422`.
+- Approving with a stale `previewVersion` token (token mismatch) returns `409 PREVIEW_STALE`.
+- Approving after the balance chain has changed (chain version mismatch) returns `409 PREVIEW_STALE`.
+- Two concurrent approval requests for the same correction: exactly one succeeds; the second returns either `200 alreadyProcessed: true` (if approval completed) or a lock timeout `503`.
+- Two concurrent correction approvals for different corrections on the same game: one proceeds under the game lock; the other waits up to 10 seconds then returns `503` if the lock is not released in time.
+- Approving a correction on an already-approved request returns `200` with `alreadyProcessed: true`.
+- Approving a correction on an already-rejected request returns `409 ALREADY_REJECTED`.
+- `GAMES.balance_chain_version` is incremented after correction approval.
+- `RECONCILIATION_RESULTS`: original row is marked with `superseded_by_id` after correction; new active row is inserted; partial unique index allows only one row with `superseded_by_id IS NULL` per balance record.
+- `BALANCE_ADJUSTMENTS.UNIQUE (correction_request_id)` prevents duplicate write on retry.
+
+### Report generation lifecycle testing
+- Calling `POST /reports/{reportId}/regenerate` on a report not marked `requiresRegeneration` returns `422`.
+- Calling `POST /reports/{reportId}/regenerate` while another generation claim is active (non-expired) returns `409 GENERATION_IN_PROGRESS`.
+- Calling `POST /reports/{reportId}/regenerate` after a previous claim has expired: new claim is accepted; orphaned replacement row from expired claim is eligible for cleanup.
+- Completed report: original row's `superseded_by_id` points to replacement row; original row's claim token is cleared.
+- Stale worker (token mismatch at completion): temp file is discarded; completed row written by newer worker is not overwritten.
+- Replacement row artifact path is different from original row artifact path (UUID-derived).
+- Orphaned replacement rows (created by expired claims) are detected via `created_by_claim_token` matching an expired claim.
+
 ## 17. Initial API Acceptance Criteria
 
 - [ ] API routes follow consistent REST conventions.
@@ -982,7 +1054,19 @@ Each endpoint must have tests covering:
 - [ ] All timestamps in responses are UTC ISO 8601.
 - [ ] API responses use consistent success and error formats.
 - [ ] Automated API tests cover positive, negative, boundary, security, and business-rule scenarios.
+- [ ] Correction impact preview endpoint is `POST`; response includes `previewVersion` and `previewGeneratedAt`.
+- [ ] Correction approval request body requires `previewVersion`; `422` returned if absent.
+- [ ] Correction approval validates `previewVersion` and `balance_chain_version`; `409 PREVIEW_STALE` returned on mismatch.
+- [ ] Correction approval acquires game locks in ascending UUID order.
+- [ ] Correction approval on already-approved request returns `200` with `alreadyProcessed: true`.
+- [ ] Correction approval on already-rejected request returns `409 ALREADY_REJECTED`.
+- [ ] Lock timeout during correction approval returns `503` with `Retry-After`.
+- [ ] `RECONCILIATION_RESULTS` versioning: original row marked with `superseded_by_id`; new active row inserted; partial unique index enforced.
+- [ ] Report regeneration claim prevents concurrent generation (`409 GENERATION_IN_PROGRESS` for valid existing claim).
+- [ ] Report regeneration uses UUID-derived artifact paths; no two rows share a path.
+- [ ] Atomic dual-row completion conditional on claim token; stale workers cannot overwrite a completed report.
+- [ ] Orphaned replacement rows are identifiable via `created_by_claim_token`.
 
 ---
 
-**Document status:** Version 1.1 — Aligned with approved decisions. Endpoint names and request fields may be refined during implementation, but the business rules and authorization requirements must remain consistent with the approved requirements.
+**Document status:** Version 1.2 — Aligned with approved decisions through N-8. Correction concurrency, preview consistency, reconciliation versioning, and report generation lifecycle fully specified. Endpoint names and request fields may be refined during implementation, but the business rules and authorization requirements must remain consistent with the approved requirements.

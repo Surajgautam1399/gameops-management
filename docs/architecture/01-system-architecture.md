@@ -2,8 +2,8 @@
 
 **Project:** GameOps Management System  
 **Document ID:** ARCH-001  
-**Version:** 1.1 — Updated with Approved Decisions  
-**Status:** Draft for System Architect Review — Approved decisions incorporated  
+**Version:** 1.2 — Correction Concurrency and Report Generation Architecture Incorporated  
+**Status:** Draft for System Architect Review — All approved decisions incorporated through N-8  
 **Architecture Style:** Modular Monolith  
 **Owner:** Product Owner
 
@@ -531,7 +531,119 @@ The correction process must not silently rewrite finalized history.
 
 It must produce traceable original and corrected results, with the original always preserved.
 
-**Remaining architecture work:** The detailed concurrency handling, failure recovery, and rollback strategy for the recalculation process still require architecture design before implementation begins. These are technical design questions, not Product Owner decisions.
+The detailed concurrency handling, effective balance calculation, preview consistency, reconciliation record versioning, report generation lifecycle, and synchronous recalculation limit are specified in Sections 7.3 through 7.8.
+
+### 7.3 Correction Approval Transaction Protocol
+
+The correction approval transaction must follow this exact sequence:
+
+1. `BEGIN` — start the transaction (READ COMMITTED isolation; game locks provide consistency within the transaction).
+2. `SET LOCAL lock_timeout = '10s'` — scope the lock timeout to this transaction. If a required game lock is held by another transaction for more than 10 seconds, PostgreSQL automatically rolls back the current transaction.
+3. `SELECT ... FROM GAMES WHERE id IN (...) FOR UPDATE` — acquire an exclusive row lock on every affected game record. When multiple games are involved, locks must be acquired in **ascending `game_id` UUID order** to prevent deadlocks (see Section 7.3, lock ordering rule).
+4. `SELECT ... FROM CORRECTION_REQUESTS WHERE id = ? FOR UPDATE` — lock the correction request row to prevent concurrent approvals of the same request.
+5. **Validate:** confirm the correction request `status` is still `Pending`; confirm `preview_approved_version` matches the current `preview_version` on the correction request row (preview staleness check — see Section 7.5).
+6. **Write:** insert the `BALANCE_ADJUSTMENTS` record; update `CORRECTION_REQUESTS.status` to `Approved`; write audit records.
+7. **Recalculate:** if the downstream chain is within the synchronous limit (see Section 7.8), perform controlled recalculation within this transaction. Otherwise enqueue for asynchronous processing.
+8. `COMMIT`
+
+**Lock timeout behavior:** If `lock_timeout` is reached, PostgreSQL rolls back the transaction automatically. The endpoint catches this error and returns `503 Service Unavailable` with a `Retry-After` hint.
+
+**Lock ordering rule:** All balance chain operations that acquire game locks must do so in ascending `game_id` UUID order. This applies to correction approval, shift finalization, and any other multi-game transaction. Consistent ordering eliminates the deadlock risk when two transactions target overlapping sets of games.
+
+### 7.4 Effective Balance Calculation
+
+Approving a correction does not modify the original `SHIFT_GAME_BALANCES` record. The original `closing_balance` column is permanently preserved.
+
+The effective closing balance for a given shift balance record is derived at calculation time:
+
+```
+effective_closing = closing_balance
+                  + SUM(corrected_value − previous_value)
+                    FOR all approved BALANCE_ADJUSTMENTS
+                    WHERE shift_game_balance_id = <target id>
+```
+
+This effective value is used as the base for:
+
+- Recalculating `net_credit_movement` in `RECONCILIATION_RESULTS`.
+- Propagating corrected opening balances to downstream shifts (traced via `opening_balance_source_shift_id`).
+
+**Balance chain version:** `GAMES.balance_chain_version` is an integer counter that is incremented by every transaction that modifies the balance chain for that game — including shift finalization, correction approval, and cancellation/replacement operations that affect balances. This counter is the mechanism for preview staleness detection (Section 7.5).
+
+### 7.5 Correction Impact Preview Consistency
+
+The preview endpoint must guarantee that the owner sees a consistent picture of the correction's downstream effects, even when another correction on the same game is submitted concurrently.
+
+**Protocol:**
+
+1. The preview is requested via `POST` (not `GET`) because the operation writes a preview token to the database.
+2. The backend acquires the game lock (`SELECT FROM GAMES FOR UPDATE`) and the correction request row lock (`SELECT FROM CORRECTION_REQUESTS FOR UPDATE`), using `READ COMMITTED` isolation. The game lock prevents any concurrent balance chain modification from proceeding while the preview is being computed; `READ COMMITTED` avoids the serialization failures that `REPEATABLE READ` would produce under concurrent row updates (PostgreSQL raises `SQLSTATE 40001` on concurrent updates under `REPEATABLE READ`).
+3. The backend reads the current balance chain under those locks and computes the full preview: affected shift balances, downstream opening balances, reconciliation results, and report runs.
+4. The backend writes `preview_version` (a new UUID), `preview_chain_version` (the current `GAMES.balance_chain_version`), and `preview_generated_at` to the `CORRECTION_REQUESTS` row atomically, using `RETURNING` to retrieve the written values.
+5. The response returns `previewVersion` and `previewGeneratedAt`. The frontend must pass `previewVersion` back in the approval request body.
+
+**At approval time:**
+
+- The backend re-acquires the game lock (Step 3 of Section 7.3).
+- It validates that the correction request's `preview_version` matches the `previewVersion` submitted by the owner, **and** that `GAMES.balance_chain_version` matches `preview_chain_version` stored on the correction request.
+- If either does not match, the approval is rejected with `409 PREVIEW_STALE`. The owner must refresh the preview before approving.
+
+This design guarantees that the owner approves based on a preview that reflects the current state of the balance chain.
+
+### 7.6 Reconciliation Record Versioning
+
+When a correction changes source data, the existing `RECONCILIATION_RESULTS` record is not overwritten. A new active record is created and the old record is marked as superseded.
+
+**Protocol (all steps within the same transaction):**
+
+1. Pre-generate a new UUID for the replacement row application-side (before entering the transaction).
+2. `UPDATE RECONCILIATION_RESULTS SET superseded_by_id = <newUUID> WHERE id = <existingId>` — mark the existing row as superseded. This runs **before** the INSERT.
+3. `INSERT INTO RECONCILIATION_RESULTS (id = <newUUID>, ...)` — create the new active row.
+4. `COMMIT` — the self-referencing foreign key on `superseded_by_id` is declared `DEFERRABLE INITIALLY DEFERRED`, so PostgreSQL checks it at commit time, after the INSERT has completed successfully.
+
+**Constraints:**
+
+- **Partial unique index:** `UNIQUE (shift_game_balance_id) WHERE superseded_by_id IS NULL` — enforces that only one active reconciliation result exists per balance record at any time. This is a standard non-deferrable partial unique index; PostgreSQL supports this combination.
+- **Deferrable FK:** The self-referencing foreign key `RECONCILIATION_RESULTS.superseded_by_id → RECONCILIATION_RESULTS.id` is declared `DEFERRABLE INITIALLY DEFERRED`. PostgreSQL supports deferrable constraints on regular foreign keys (not on partial unique indexes). Deferring the FK check allows the UPDATE to reference the not-yet-inserted replacement row within the same transaction.
+
+The active reconciliation result for any balance record is always the row where `superseded_by_id IS NULL`.
+
+### 7.7 Report Generation Lifecycle
+
+When a report regeneration is triggered by an approved correction:
+
+1. **Claim:** The backend claims the original `REPORT_RUNS` row by writing `generation_claim_token` (a new UUID) and `claim_expires_at` (current time + configured lease duration) in an atomic update. This write is conditional: it proceeds only if the row is not already in a `Generating` state with a valid (non-expired) claim token.
+
+2. **Create replacement row:** The backend inserts a new `REPORT_RUNS` row for the replacement report. This row has its own unique UUID. The artifact file path is derived from the **replacement row's UUID** — not a shared or predictable path. No two generation workers can write to the same artifact path.
+
+3. **Record provenance:** The replacement row's `created_by_claim_token` column records the claim token from Step 1. This links the replacement row to the specific generation attempt that created it.
+
+4. **Generate:** The worker generates the report to its uniquely-pathed temp file.
+
+5. **Atomic completion:** When generation finishes, the backend atomically updates both rows in a single transaction:
+   - Marks the original row as superseded (sets `superseded_by_id = <replacementId>`, clears the claim token).
+   - Marks the replacement row as `Completed` and sets its `file_path`.
+   - This write is conditional on the original row's `generation_claim_token` still matching the worker's token. If the token does not match, the worker's claim has been superseded; the worker discards its temp file and exits without writing.
+
+6. **Lease expiration and recovery:** If a worker's claim expires before it completes, the original row (with an expired `claim_expires_at`) becomes eligible for reclaiming by a new worker. A maintenance process identifies orphaned replacement rows — those whose `created_by_claim_token` matches a claim token that has expired and been replaced — and deletes the orphaned row and its associated temp file.
+
+**Key safety properties:**
+- Stale workers cannot overwrite a completed report (token mismatch check at step 5).
+- Stale workers cannot write to the path of a new worker's artifact (unique UUID-based paths).
+- Abandoned generation attempts are cleaned up without manual intervention.
+
+### 7.8 Synchronous Recalculation Limit
+
+Controlled recalculation is performed synchronously within the correction approval transaction when the downstream chain is short. For longer chains, synchronous recalculation would hold game locks for an unacceptable duration and must be deferred to an asynchronous queue.
+
+**Benchmark requirement:** A pre-go-live performance benchmark must establish the maximum number of downstream shift records that can be recalculated within an acceptable synchronous response time. The target is approximately 3 seconds of total recalculation time. The benchmark-derived count becomes the **synchronous chain limit**.
+
+**Runtime behavior:**
+
+- If the correction's downstream chain is within the synchronous limit: recalculation completes within the approval transaction, and the response confirms full completion.
+- If the chain exceeds the synchronous limit: the approval transaction completes immediately (correction is recorded as approved, game lock released), and recalculation is enqueued for asynchronous processing. The response indicates that recalculation is in progress. The owner receives a notification when asynchronous recalculation finishes.
+
+The specific synchronous limit value and the 3-second target are both pending confirmation from the pre-go-live benchmark. This benchmark must be conducted on representative production-scale data before go-live.
 
 ---
 
@@ -711,7 +823,9 @@ The QA Test Strategy and Test Plan is maintained as a separate project document.
 | Time-zone errors | Incorrect business-day boundary calculations | America/Chicago confirmed; UTC storage; IANA-aware date library; boundary tests |
 | Duplicate vendor entries | Incorrect reconciliation | Validation; Hard Discrepancy alert; audit log |
 | Late vendor entry mishandling | Incorrect shift balances | Formal late-entry request workflow; original shift preserved; owner approval required |
-| Recalculation failure mid-process | Inconsistent downstream records | Transaction boundaries; failure recovery design (still required) |
+| Recalculation failure mid-process | Inconsistent downstream records | Transaction boundaries; game lock with 10s timeout; automatic rollback on lock timeout; async queue for chains exceeding the synchronous limit |
+| Concurrent report generation | Duplicate or corrupted report artifacts | Claim token + lease expiration on original row; unique artifact paths derived from replacement row UUID; atomic dual-row completion conditional on claim token; orphaned-row maintenance process |
+| Preview approved after balance chain changes | Owner approves based on stale impact data | preview_chain_version validated against GAMES.balance_chain_version at approval; 409 PREVIEW_STALE forces preview refresh |
 | Server or power failure | Application downtime or data loss | UPS, backups, monitoring, recovery testing |
 | Incomplete audit history | Reduced traceability | Centralized audit recording; append-only access restrictions |
 
@@ -739,6 +853,14 @@ The following decisions have been reviewed and approved by the Product Owner.
 | Report storage | Self-hosted server filesystem. 12-month online availability. 90-day backup retention. Role-based access. Sensitive reports owner-only. |
 | Public and private access topology | **Public HTTPS** for registration and login. **Tailscale or WireGuard VPN** for administrative access. PostgreSQL not publicly exposed. Final topology requires security review. |
 | Credit precision | **INTEGER only.** Decimal values rejected at application layer. |
+| Correction approval transaction protocol (N-1) | `BEGIN` → `SET LOCAL lock_timeout = '10s'` → `SELECT GAMES FOR UPDATE` (ascending `game_id` UUID order) → `SELECT CORRECTION_REQUESTS FOR UPDATE` → validate → write → recalculate or enqueue → `COMMIT`. Lock timeout triggers automatic rollback; endpoint returns 503 with `Retry-After`. |
+| Effective balance calculation (N-2) | `effective_closing = closing_balance + SUM(corrected_value − previous_value)` over approved `BALANCE_ADJUSTMENTS`. `SHIFT_GAME_BALANCES` records are never modified. `GAMES.balance_chain_version` is incremented by every chain-modifying transaction. |
+| Preview consistency via game lock (N-3) | Preview endpoint is `POST`. Backend acquires game lock + correction request row lock under `READ COMMITTED`. Writes `preview_version` (UUID), `preview_chain_version`, and `preview_generated_at` to `CORRECTION_REQUESTS` atomically. At approval, validates both `preview_version` and `preview_chain_version` under the game lock before proceeding; `409 PREVIEW_STALE` if either does not match. |
+| Reconciliation record versioning (N-4) | `UPDATE` old row (set `superseded_by_id = newUUID`) **before** `INSERT` new row within the same transaction. Partial unique index on `(shift_game_balance_id) WHERE superseded_by_id IS NULL`. Self-referencing FK on `superseded_by_id` declared `DEFERRABLE INITIALLY DEFERRED`. Active row is the one with `superseded_by_id IS NULL`. |
+| Report generation lifecycle (N-5) | Claim token (UUID) + lease expiration on original `REPORT_RUNS` row during regeneration. Unique artifact path per replacement row UUID. Replacement row records `created_by_claim_token`. Atomic dual-row completion conditional on claim token still matching. Orphaned replacement rows and temp files cleaned up by maintenance process. |
+| Lock ordering for balance chain operations (N-6) | All balance chain transactions acquire game locks in ascending `game_id` UUID order. Applies to correction approval, shift finalization, and any other multi-game transaction. Prevents deadlocks when two transactions affect overlapping game sets. |
+| Approval idempotency (N-7) | Submitting an approval request for an already-approved correction returns `200` with `alreadyProcessed: true`. Submitting an approval request for an already-rejected correction returns `409 ALREADY_REJECTED`. |
+| Synchronous chain limit (N-8) | Pre-go-live benchmark establishes the maximum downstream chain length processable within approximately 3 seconds. Chains within the limit are recalculated synchronously within the approval transaction. Chains beyond the limit are queued for asynchronous processing. Specific limit and 3-second target are pending benchmark confirmation. |
 
 ### 14.2 Open Technical Decisions
 
@@ -749,7 +871,6 @@ The following items require resolution before or during implementation. They are
 | Final frontend and backend framework approval | Proposed (Next.js, Node.js); requires PO approval before implementation begins |
 | Authentication library (Auth.js or equivalent) | Proposed; requires security review and PO approval |
 | Cross-business-day shift edge cases | Opening time determines business day (confirmed); specific implementation edge cases need specification |
-| Correction concurrency, failure recovery, rollback strategy | Requires detailed architecture design |
 | RPO and RTO definitions | Not yet formally defined |
 | Final network topology details | Direction confirmed (VPN); specific routing and firewall rules require security review |
 | Server hardware selection | Pending |
@@ -767,7 +888,6 @@ Before implementation begins, the System Architect should:
 - Identify contradictions and missing requirements.
 - Evaluate the proposed technology stack.
 - Review security boundaries.
-- Design correction concurrency and rollback strategy.
 - Resolve or document all open technical decisions in Section 14.2.
 - Produce architecture decision records.
 - Present recommendations to the Product Owner.
@@ -778,8 +898,10 @@ The Product Owner must approve significant architectural and business-rule chang
 
 ## 16. Document Status
 
-**Version 1.1** — This document has been updated to incorporate all Product Owner decisions approved during the pre-development planning phase. The resolved decisions in Section 14.1 are confirmed and must not be reopened without Product Owner review.
+**Version 1.2** — This document incorporates all Product Owner decisions approved through Revision 4 of the correction concurrency and report generation architecture review, including decisions N-1 through N-8. The resolved decisions in Section 14.1 are confirmed and must not be reopened without Product Owner review.
+
+Sections 7.3 through 7.8 specify the correction approval transaction protocol, effective balance calculation, preview consistency, reconciliation record versioning, report generation lifecycle, and synchronous recalculation limit. These sections represent approved architecture and are ready for implementation planning.
 
 The open items in Section 14.2 are technical implementation questions. They must be resolved by the System Architect before development begins on their respective modules.
 
-The original Version 1.0 was reconstructed from planning notes. Section 16 of that version was truncated and has been replaced by this status note.
+**Pending pre-go-live:** The synchronous chain limit (N-8) and lease duration threshold (N-7 — abandoned generation threshold) require confirmation from the pre-go-live performance benchmark before those specific constants are finalized.
