@@ -22,11 +22,28 @@ Claude Code acts as the AI engineering coordinator and may delegate specialized 
 
 Agents must respect their assigned responsibilities and report cross-team dependencies.
 
+## Project Documentation
+
+The `docs/` directory is the authoritative source for all project decisions. No agent may override, contradict, or silently change what is recorded there.
+
+| Document | Path | Contents |
+|---|---|---|
+| Product Requirements | `docs/requirements/00-product-requirements.md` | PRD v1.0 |
+| Software Requirements | `docs/requirements/02-software-requirements.md` | SRS v1.1 |
+| System Architecture | `docs/architecture/01-system-architecture.md` | Architecture v1.1 |
+| Database Design | `docs/database/03-database-design.md` | DB Design v1.1 |
+| API Design | `docs/api/04-api-design.md` | API v1.1 |
+| UI/UX Design | `docs/design/05-ui-ux-design.md` | UI/UX v1.1 |
+| QA Strategy | `docs/qa/06-qa-test-strategy.md` | QA Strategy v1.0 (Preliminary) |
+
+**Note:** A file named `01_SYSTEM_ARCHITECTURE.md` exists at the repository root. It contains the original PRD content (v1.0) and is superseded by the documents above. Its disposition is a pending Product Owner decision. Do not treat it as authoritative.
+
 ## Engineering Principles
 
 - Prefer a modular monolith for Version 1.
-- Use TypeScript where appropriate.
-- Use PostgreSQL as the proposed relational database.
+- Use a relational database with strong transactional integrity.
+- Prefer a strongly typed application language.
+- Follow the technology choices documented in the proposed stack, subject to formal Product Owner approval.
 - Keep business logic separate from presentation logic.
 - Validate all important inputs on the backend.
 - Enforce permissions on the server.
@@ -34,7 +51,24 @@ Agents must respect their assigned responsibilities and report cross-team depend
 - Write maintainable, testable code.
 - Do not introduce unnecessary complexity or microservices.
 
-The technology stack remains subject to architecture review and Product Owner approval.
+### Proposed technology stack
+
+The following technologies are the current working direction. They are **proposed**, not yet formally approved. Final selection requires architecture review, security assessment, and Product Owner approval before implementation begins.
+
+| Layer | Proposed technology |
+|---|---|
+| Frontend | Next.js and React |
+| Language | TypeScript |
+| Backend | Node.js |
+| Database | PostgreSQL |
+| ORM | Prisma |
+| Styling | Tailwind CSS |
+| Charts | Recharts |
+| Authentication | Auth.js or equivalent — **pending security review and PO approval** |
+| Testing | Vitest |
+| UI automation | Playwright |
+| Containers | Docker Compose |
+| Private network | Tailscale or WireGuard |
 
 ## Critical Business Rules
 
@@ -53,14 +87,16 @@ Version 1 supports whole-number credits only.
 - Closing drafts may be edited before submission.
 - Finalized closing balances become the next shift's opening balances.
 - Do not silently derive new openings from an unfinalized prior shift.
-- Business day starts at 8:00 AM local time. Exact time zone and daylight-saving rules require architecture confirmation.
+- Business day starts at **8:00 AM America/Chicago**. Daylight-saving transitions are handled automatically via the IANA time-zone identifier. All system timestamps are stored in UTC. Business-day boundary calculations use America/Chicago.
 
 ### Corrections
 
 - Only the owner approves or rejects corrections in Version 1.
-- A decision reason is mandatory.
-- Original finalized records must remain preserved.
-- Historical corrections require impact preview and controlled recalculation.
+- A **request reason** is mandatory at submission (provided by the agent).
+- A **decision reason** is mandatory for both approval and rejection (provided by the owner).
+- An impact preview must be presented to the owner before approval is confirmed.
+- Original finalized records must remain preserved. Corrections are recorded as separate adjustments.
+- Approved corrections trigger controlled recalculation of all affected downstream records.
 - Every important change must be auditable.
 
 ### Access control
