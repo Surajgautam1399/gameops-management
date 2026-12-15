@@ -2,8 +2,8 @@
 
 **Project:** GameOps Management System  
 **Document ID:** ARCH-001  
-**Version:** 1.2 — Correction Concurrency and Report Generation Architecture Incorporated  
-**Status:** Draft for System Architect Review — All approved decisions incorporated through N-8  
+**Version:** 1.4 — Full Technology Stack Approved; Phase 1 Plan Prepared  
+**Status:** Approved for Implementation Planning — All technology decisions resolved; awaiting PO authorization to begin Phase 1  
 **Architecture Style:** Modular Monolith  
 **Owner:** Product Owner
 
@@ -48,25 +48,28 @@ The system should:
 
 ---
 
-## 2. Proposed Technology Stack
+## 2. Technology Stack
 
-The following stack is proposed. Final selection requires architecture review, security assessment, and Product Owner approval.
-
-| Layer | Proposed technology | Purpose |
+| Layer | Technology | Approval status |
 |---|---|---|
-| Frontend | Next.js and React | Web application |
-| Language | TypeScript | Type safety |
-| Backend | Node.js | Application services and APIs |
-| Database | PostgreSQL | Persistent relational data |
-| ORM | Prisma | Database access and migrations |
-| Styling | Tailwind CSS | Responsive interface |
-| Charts | Recharts | Operational dashboards |
-| Authentication | Auth.js or equivalent | Authentication and sessions |
-| Testing | Vitest | Unit and selected integration tests |
-| UI automation | Playwright | Browser automation |
-| Containers | Docker Compose | Local and server deployment |
-| Version control | Git and GitHub | Source control |
-| Private network | Tailscale or WireGuard | Administrative VPN access |
+| Frontend | Next.js (App Router) and React | **PO-Approved** |
+| Language | TypeScript | **PO-Approved** |
+| Backend | Node.js (via Next.js Route Handlers / Server Actions) | **PO-Approved** |
+| Database | PostgreSQL | **PO-Approved** |
+| ORM | Prisma | **PO-Approved** |
+| Styling | Tailwind CSS | **PO-Approved** |
+| Charts | Recharts | **PO-Approved** |
+| Authentication | Better Auth v1.7 (install target: v1.7.30 or latest v1.7.x patch) | **PO-Approved** |
+| Email delivery | Resend (transactional only: account verification, password reset, security notifications) | **PO-Approved** |
+| Testing | Vitest | **PO-Approved** |
+| UI automation | Playwright | **PO-Approved** |
+| Containers | Docker Compose | **PO-Approved** |
+| Version control | Git and GitHub | **PO-Approved** |
+| Private network | Tailscale or WireGuard | **PO-Approved** |
+
+**Architecture direction (approved):** One unified Next.js application handles both frontend and backend. React Server Components and Client Components are used in the presentation layer. Next.js Route Handlers and Server Actions serve as the API layer. All business logic resides in backend-only service modules; frontend components must not implement business rules or access the database directly.
+
+**Version notes:** Next.js 16 (current stable: 16.5.1) replaces `middleware.ts` with `proxy.ts` (the exported function is renamed from `middleware` to `proxy`; `middleware.ts` is deprecated and will be removed in a future version). Prisma 7 (current stable: 7.10.1) is approved; Prisma 8 is in release-candidate status and is not yet used. Better Auth v1.7.30 is the current installation target; verify the latest v1.7.x patch before installing.
 
 ---
 
@@ -651,29 +654,90 @@ The specific synchronous limit value and the 3-second target are both pending co
 
 ### 8.1 Authentication
 
-- Secure password hashing.
-- Email verification.
-- Owner approval.
-- Secure session management.
-- Login attempt protection.
-- Optional two-factor authentication.
+**Selected library:** Better Auth v1.7 (verify latest v1.7.x patch before installing).
+
+**Configuration requirements:**
+
+- Better Auth is initialized in a single server-only module (`lib/auth.ts`). Authentication secrets and server-only auth logic must never be imported into Client Components.
+- Route Handlers at `app/api/auth/[...all]/route.ts` expose Better Auth's HTTP endpoints to the application via `toNextJsHandler(auth.handler)`.
+- In Next.js 16, session checking and unapproved-user redirection is implemented in `proxy.ts` (not `middleware.ts`, which is deprecated in Next.js 16). The exported function is named `proxy`. `proxy.ts` runs on the Node.js runtime.
+- `proxy.ts` enforces basic session presence and account status checks only. It is **not** the authorization boundary for protected operations.
+- Every protected Server Action and Route Handler must independently verify the authenticated session, the user's approval and active-account status, and the required GameOps permission. `proxy.ts` and client-side route checks are not sufficient as standalone authorization.
+
+**Identity and credentials:**
+
+- Email and password registration and login via Better Auth's `emailAndPassword` plugin.
+- Password hashing with scrypt (Node.js built-in, configured by Better Auth). Passwords must never be stored in plaintext.
+- Email verification is required before an account can proceed to the owner-approval step. Better Auth's built-in verification flow is used; the application supplies the email transport callback.
+- Password reset and account recovery via Better Auth's built-in flow; application supplies the email transport callback.
+- Login rate limiting via Better Auth's built-in rate limiter (default: 3 attempts per 10 seconds per IP on the sign-in endpoint). Configuration should be reviewed and adjusted during implementation if stricter limits are warranted.
+- Brute-force protection via the same rate-limiting mechanism.
+
+**Two-factor authentication:**
+
+- Optional TOTP-based 2FA is included in the authentication implementation phase. It is not mandatory for all users unless the Product Owner changes that requirement.
+- The Better Auth two-factor plugin (part of the core package — no separate install) provides TOTP, backup/recovery codes, and account recovery flows.
+- Test scenarios must cover: enrollment, verification, recovery via backup code, 2FA disabling, and lost-device recovery.
+
+**Post-registration approval workflow:**
+
+- Registration requires email verification. A verified account does not automatically gain access to business data.
+- After email verification, the account enters a pending-approval state. The owner must explicitly approve the account before business data access is granted.
+- Better Auth's before-hook on sign-in is used to block accounts not in `APPROVED` status. Users in `PENDING`, `REJECTED`, or `SUSPENDED` states are denied a session.
+- Owner approval and all account-status changes are recorded in the audit log.
+
+**Authentication event auditability:**
+
+- All significant authentication events must be recorded: registration, email verification, login, logout, failed login attempts, password reset, 2FA enrollment/disabling, owner approval and rejection, account suspension.
+- These are recorded via Better Auth's after-hooks or directly in the application's audit logging layer.
 
 ### 8.2 Authorization
 
-- Custom role-based permissions.
-- Backend permission enforcement.
-- Owner-only administrative functionality.
-- Restricted agent history access.
-- Owner-only correction approval.
-- Owner-only late vendor addition request approval.
+The GameOps ROLES, PERMISSIONS, USER_ROLES, and ROLE_PERMISSIONS tables are the authoritative RBAC store. Better Auth's RBAC plugin must **not** be used; it would create a competing RBAC system separate from the application's data model.
+
+Authorization is enforced as follows:
+
+- Every protected Server Action and Route Handler calls a shared `requirePermission(session, permissionKey)` utility that: (1) verifies session validity, (2) verifies `approvalStatus === APPROVED` and `isActive === true`, (3) queries the user's effective permissions from the GameOps RBAC tables, and (4) returns an authorization error if the required permission is not held.
+- Client-side route protection (hidden buttons, conditional rendering) is a UX feature only and must never be treated as a security control.
+- Owner-only operations (correction approval, late-entry approval, shift cancellation, settings updates) are enforced at the server layer regardless of what the client presents.
 
 ### 8.3 Session Security
 
-Automatic logout after 30 minutes of inactivity.
+**Session strategy:** Database-backed sessions (not JWT). Database sessions support server-side revocation.
 
-The exact session expiration and renewal behavior must be defined during authentication implementation.
+**Session lifetime:** 30-minute inactivity timeout. Configured via Better Auth's `expiresIn: 1800` and `updateAge: 300` (session refreshed on activity within the renewal window). A session with no activity for 30 minutes expires and requires re-authentication.
 
-### 8.4 Network Security
+**Session revocation:** Supported via Better Auth's `revokeSessions()` (all devices), `revokeOtherSessions()`, and `revokeSession(token)`. Revocation is effective immediately because sessions are database-backed.
+
+**Cookie caching:** `cookieCache` must remain disabled. Enabling it would allow revoked sessions to persist on other devices until the cache cookie expires, undermining session revocation guarantees.
+
+**Cookie flags:** HTTP-only, Secure, and appropriate SameSite settings are enforced by Better Auth in production by default.
+
+**CSRF protection:** Better Auth uses SameSite cookies as the primary CSRF mitigation. CSRF protection behavior for Next.js Route Handlers and Server Actions must be verified during implementation to confirm it covers both surfaces completely.
+
+**Session test coverage must include:** inactivity expiration, active-session renewal, logout (single device), revocation (all devices), and concurrent session behavior.
+
+### 8.4 Email Delivery
+
+**Selected provider:** Resend (transactional email only).
+
+**Approved email use cases:**
+1. Account email verification links.
+2. Password-reset links.
+3. Important account-security notifications (password changed, 2FA enrolled/disabled, account suspended).
+4. Future operational notifications (shift alerts, correction decisions) only if separately approved by the Product Owner.
+
+**Implementation requirements:**
+- Resend is integrated server-side only via its Node.js SDK. Email sending must never be triggered from Client Components.
+- The Resend API key is stored exclusively in environment variables. It must never be committed to version control, logged, or exposed in client-facing code.
+- Separate API keys are used for development and production environments.
+- The sending domain must be verified with Resend and DNS records configured: SPF, DKIM, and DMARC.
+- Verification and password-reset links must use secure, single-use, expiring tokens. Tokens must not be reusable after the first use or after expiry.
+- Delivery failures must be handled gracefully with appropriate retry behavior. Permanent failures (invalid address, bounce) must be surfaced for operator awareness.
+- Email sending operations must be logged (recipient, type, timestamp, status) without logging token values or sensitive message contents.
+- The Resend integration must be encapsulated behind a reusable `EmailService` interface (`lib/email.ts` or equivalent), so the sending provider can be replaced without changes to calling code.
+
+### 8.6 Network Security
 
 **Confirmed access model:**
 
@@ -682,7 +746,7 @@ The exact session expiration and renewal behavior must be defined during authent
 - PostgreSQL is not exposed directly to the public internet.
 - Secure communication between application services.
 
-### 8.5 Audit Logging
+### 8.7 Audit Logging
 
 Important operations must capture:
 
@@ -853,6 +917,11 @@ The following decisions have been reviewed and approved by the Product Owner.
 | Report storage | Self-hosted server filesystem. 12-month online availability. 90-day backup retention. Role-based access. Sensitive reports owner-only. |
 | Public and private access topology | **Public HTTPS** for registration and login. **Tailscale or WireGuard VPN** for administrative access. PostgreSQL not publicly exposed. Final topology requires security review. |
 | Credit precision | **INTEGER only.** Decimal values rejected at application layer. |
+| Framework and runtime | **Next.js (App Router) + React + Node.js + TypeScript.** One unified application. Route Handlers and Server Actions as the API layer. Business logic in backend-only service modules. Frontend components must not implement business rules or access the database directly. Current stable: Next.js 16.5.1. |
+| ORM and database | **Prisma 7** (current stable: 7.10.1) with **PostgreSQL**. Prisma 8 is in release-candidate status and is not used. Version will be pinned; upgrade to Prisma 8 requires PO decision after stable release. |
+| Authentication library | **Better Auth v1.7** (install target: v1.7.30 or latest v1.7.x patch — verify before install). Database-backed sessions. No JWT. No `cookieCache`. Better Auth RBAC plugin not used; GameOps RBAC tables remain authoritative. |
+| Optional TOTP 2FA | **Included in the authentication implementation phase** using Better Auth's two-factor plugin (core package, no separate install). TOTP + backup codes. Not mandatory for all users. |
+| Email delivery provider | **Resend.** Transactional email only: account verification, password reset, account-security notifications. Future operational notifications require separate PO approval. API key in environment variables only. EmailService interface encapsulates provider. |
 | Correction approval transaction protocol (N-1) | `BEGIN` → `SET LOCAL lock_timeout = '10s'` → `SELECT GAMES FOR UPDATE` (ascending `game_id` UUID order) → `SELECT CORRECTION_REQUESTS FOR UPDATE` → validate → write → recalculate or enqueue → `COMMIT`. Lock timeout triggers automatic rollback; endpoint returns 503 with `Retry-After`. |
 | Effective balance calculation (N-2) | `effective_closing = closing_balance + SUM(corrected_value − previous_value)` over approved `BALANCE_ADJUSTMENTS`. `SHIFT_GAME_BALANCES` records are never modified. `GAMES.balance_chain_version` is incremented by every chain-modifying transaction. |
 | Preview consistency via game lock (N-3) | Preview endpoint is `POST`. Backend acquires game lock + correction request row lock under `READ COMMITTED`. Writes `preview_version` (UUID), `preview_chain_version`, and `preview_generated_at` to `CORRECTION_REQUESTS` atomically. At approval, validates both `preview_version` and `preview_chain_version` under the game lock before proceeding; `409 PREVIEW_STALE` if either does not match. |
@@ -868,8 +937,7 @@ The following items require resolution before or during implementation. They are
 
 | Item | Why It Remains Open |
 |---|---|
-| Final frontend and backend framework approval | Proposed (Next.js, Node.js); requires PO approval before implementation begins |
-| Authentication library (Auth.js or equivalent) | Proposed; requires security review and PO approval |
+| Implementation authorization | Phase 1 plan prepared and awaiting explicit Product Owner authorization. No scaffold commands, package installations, or application source files may be created until PO authorizes Phase 1. |
 | Cross-business-day shift edge cases | Opening time determines business day (confirmed); specific implementation edge cases need specification |
 | RPO and RTO definitions | Not yet formally defined |
 | Final network topology details | Direction confirmed (VPN); specific routing and firewall rules require security review |
@@ -898,7 +966,9 @@ The Product Owner must approve significant architectural and business-rule chang
 
 ## 16. Document Status
 
-**Version 1.2** — This document incorporates all Product Owner decisions approved through Revision 4 of the correction concurrency and report generation architecture review, including decisions N-1 through N-8. The resolved decisions in Section 14.1 are confirmed and must not be reopened without Product Owner review.
+**Version 1.4** — All technology decisions are now resolved. The complete approved stack is recorded in Section 2. Resend is approved as the transactional email delivery provider (Section 8.4). The full authentication architecture — including Better Auth v1.7, Next.js 16 `proxy.ts` convention, database sessions, GameOps RBAC as the sole permission authority, optional TOTP, and the owner approval workflow — is specified in Sections 8.1–8.3. The Phase 1 implementation plan is in `docs/planning/07-phase1-implementation-plan.md`. Implementation remains on hold pending explicit Product Owner authorization to begin Phase 1.
+
+**Pending pre-go-live (not blocking Phase 1):** Synchronous chain limit benchmark (N-8), lease duration threshold, and 3-second recalculation target require confirmation from the pre-go-live performance benchmark. The resolved decisions in Section 14.1 are confirmed and must not be reopened without Product Owner review.
 
 Sections 7.3 through 7.8 specify the correction approval transaction protocol, effective balance calculation, preview consistency, reconciliation record versioning, report generation lifecycle, and synchronous recalculation limit. These sections represent approved architecture and are ready for implementation planning.
 

@@ -53,22 +53,25 @@ The `docs/` directory is the authoritative source for all project decisions. No 
 
 ### Proposed technology stack
 
-The following technologies are the current working direction. They are **proposed**, not yet formally approved. Final selection requires architecture review, security assessment, and Product Owner approval before implementation begins.
+| Layer | Technology | Status |
+|---|---|---|
+| Frontend | Next.js 16 (App Router) and React | **PO-Approved** |
+| Language | TypeScript | **PO-Approved** |
+| Backend | Node.js (Next.js Route Handlers / Server Actions) | **PO-Approved** |
+| Database | PostgreSQL | **PO-Approved** |
+| ORM | Prisma 7 (current stable: 7.10.1) | **PO-Approved** |
+| Styling | Tailwind CSS | **PO-Approved** |
+| Charts | Recharts | **PO-Approved** |
+| Authentication | Better Auth v1.7 (install target: v1.7.30 or latest v1.7.x patch) | **PO-Approved** |
+| Email delivery | Resend | **PO-Approved** |
+| Testing | Vitest | **PO-Approved** |
+| UI automation | Playwright | **PO-Approved** |
+| Containers | Docker Compose | **PO-Approved** |
+| Private network | Tailscale or WireGuard | **PO-Approved** |
 
-| Layer | Proposed technology |
-|---|---|
-| Frontend | Next.js and React |
-| Language | TypeScript |
-| Backend | Node.js |
-| Database | PostgreSQL |
-| ORM | Prisma |
-| Styling | Tailwind CSS |
-| Charts | Recharts |
-| Authentication | Auth.js or equivalent — **pending security review and PO approval** |
-| Testing | Vitest |
-| UI automation | Playwright |
-| Containers | Docker Compose |
-| Private network | Tailscale or WireGuard |
+**Architecture direction (approved):** One unified Next.js application. Route Handlers and Server Actions as the API layer. All business logic in backend-only service modules. Frontend components must not implement business rules or access the database directly.
+
+**Next.js 16 notes:** `middleware.ts` is deprecated — use `proxy.ts` with exported function named `proxy`. Prisma 8 is in RC and is not used; upgrade requires a future PO decision.
 
 ## Critical Business Rules
 
@@ -137,6 +140,19 @@ After implementation:
 
 ## Current Project Stage
 
-Repository initialization and architecture preparation.
+Architecture and planning complete. Technology stack fully approved. Phase 1 implementation plan prepared and awaiting explicit Product Owner authorization to begin.
 
-**Current instruction: Do not start application implementation yet. First review project documentation, identify missing decisions, and prepare an implementation plan for Product Owner approval.**
+**Current instruction: Do not begin implementation. All technology decisions are resolved. Phase 1 plan is in `docs/planning/07-phase1-implementation-plan.md`. Wait for explicit PO authorization before running any scaffold commands, installing packages, or creating application source files.**
+
+## Implementation Hold
+
+The following are explicitly prohibited until Product Owner authorization is given:
+
+- Running `create-next-app` or any scaffold command.
+- Installing or updating npm packages.
+- Creating application source files.
+- Creating database migrations.
+- Configuring Better Auth, Prisma, or Resend.
+- Creating or modifying a database.
+- Creating external accounts or API keys.
+- Committing or pushing changes without explicit PO instruction.
